@@ -18,6 +18,13 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      # Only the default branch saves: its caches are readable by every branch and pull request, while a cache saved
+      # anywhere else is readable by that ref alone and would only take up storage.
+      SAVE_CACHE: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    outputs:
+      cache-key: ${{ steps.key.outputs.key }}
+      save-cache: ${{ env.SAVE_CACHE }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -25,12 +32,26 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Restore the BuildKit cache mounts
+      - name: Compute the cache key
+        id: key
+        run: echo "key=buildkit-cache-${{ hashFiles('gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', '**/*.gradle.kts') }}" >> "$GITHUB_OUTPUT"
+
+      # Saves in its post step, which runs after the post step of the cache dance has extracted the cache mounts.
+      - name: Restore and save the BuildKit cache mounts
         id: cache
+        if: env.SAVE_CACHE == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/buildkit-cache
-          key: buildkit-cache-${{ hashFiles('gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', '**/*.gradle.kts') }}
+          key: ${{ steps.key.outputs.key }}
+          restore-keys: buildkit-cache-
+
+      - name: Restore the BuildKit cache mounts
+        if: env.SAVE_CACHE != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/buildkit-cache
+          key: ${{ steps.key.outputs.key }}
           restore-keys: buildkit-cache-
 
       - name: Inject the cache mounts into BuildKit
@@ -42,7 +63,7 @@ jobs:
               "${{ runner.temp }}/buildkit-cache/utrecorder": "/utrecorder/.utrecorder/cache"
             }
           scratch-dir: ${{ runner.temp }}/buildkit-scratch
-          skip-extraction: ${{ steps.cache.outputs.cache-hit == 'true' }}
+          skip-extraction: ${{ env.SAVE_CACHE != 'true' || steps.cache.outputs.cache-hit == 'true' }}
 
       - name: Build and test
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -52,3 +73,29 @@ jobs:
           target: builder
           push: false
           outputs: type=cacheonly
+
+  # Deletes every BuildKit cache but the one of the current key on the default branch, once that one exists, so that
+  # caches of old keys and of other refs do not take up storage until GitHub evicts them.
+  prune-cache:
+    needs: check
+    if: needs.check.outputs.save-cache == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Delete the stale BuildKit caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          KEY: ${{ needs.check.outputs.cache-key }}
+          REF: ${{ github.ref }}
+        run: |
+          caches=$(gh cache list --key buildkit-cache- --limit 100 --json id,key,ref)
+          if ! jq -e 'any(.key == env.KEY and .ref == env.REF)' <<< "$caches" > /dev/null; then
+            echo "::warning::The cache $KEY is missing on $REF, so the stale caches stay."
+            exit 0
+          fi
+          jq -r '.[] | select(.key != env.KEY or .ref != env.REF) | .id' <<< "$caches" | while read -r id; do
+            gh cache delete "$id"
+          done
